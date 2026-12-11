@@ -1,0 +1,19 @@
+[Unit]
+Description=Firefox keepalive (niri)
+Documentation=https://github.com/AlessandroTelesca/firefox-keepalive
+PartOf=graphical-session.target
+After=graphical-session.target
+Requisite=graphical-session.target
+ConditionEnvironment=NIRI_SOCKET
+
+[Service]
+ExecStart=%h/.local/bin/firefox-keepalive-niri
+# Only the daemon gets SIGTERM, so it can move the window back before leftovers are killed.
+KillMode=mixed
+# Giving up after a Firefox crash is a clean exit, so this does not loop.
+Restart=on-failure
+RestartSec=2
+TimeoutStopSec=10
+
+[Install]
+WantedBy=graphical-session.target

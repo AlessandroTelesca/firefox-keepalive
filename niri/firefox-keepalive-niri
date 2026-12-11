@@ -1,0 +1,249 @@
+#!/bin/bash
+# SPDX-License-Identifier: GPL-2.0-or-later
+# SPDX-FileCopyrightText: 2026 AlessandroTelesca
+#
+# niri port of the Firefox Keepalive GNOME extension: keeps one private Firefox
+# window alive so Firefox stays resident. niri has no minimize, so the window is
+# parked on a named workspace ($FIREFOX_KEEPALIVE_WORKSPACE, default "minimized").
+#
+# Runtime files in $XDG_RUNTIME_DIR/firefox-keepalive/:
+#   window-id       niri window id of the parked keepalive window (only while parked)
+#   pid             PID of the keepalive Firefox
+#   last-window-id  like window-id, but kept across a clean stop, for re-adoption
+#
+# Env overrides (for testing): FIREFOX_KEEPALIVE_{CMD,PROC,WORKSPACE,DELAY,MIN_LIFETIME}.
+
+set -u
+
+PROC=${FIREFOX_KEEPALIVE_PROC:-firefox}
+WORKSPACE=${FIREFOX_KEEPALIVE_WORKSPACE:-minimized}
+# Let login settle / let a quitting Firefox release its profile lock.
+DELAY=${FIREFOX_KEEPALIVE_DELAY:-3}
+# A keepalive that dies this fast without ever opening a window is crashing.
+MIN_LIFETIME=${FIREFOX_KEEPALIVE_MIN_LIFETIME:-10}
+# systemd-run --scope execs Firefox in place (same PID, own scope, so stopping
+# this service leaves it running); /usr/bin/firefox also execs the real binary.
+if [[ -n ${FIREFOX_KEEPALIVE_CMD:-} ]]; then
+    read -r -a LAUNCH <<<"$FIREFOX_KEEPALIVE_CMD"
+else
+    LAUNCH=(systemd-run --user --scope --quiet --collect
+        '--description=Firefox keepalive' firefox --private-window about:blank)
+fi
+
+DIR=${XDG_RUNTIME_DIR:?XDG_RUNTIME_DIR not set}/firefox-keepalive
+mkdir -p "$DIR"
+
+PID=       # keepalive Firefox PID
+WID=       # keepalive window id while it exists
+GOT=0      # did the keepalive process ever open a window
+GONE=0     # keepalive window was closed; later windows of the PID are the user's
+
+# Journal priority prefixes (<3> error, <4> warning, <6> info) only under systemd.
+log() {
+    local lvl=$1
+    shift
+    if [[ -n ${JOURNAL_STREAM:-} ]]; then
+        printf '<%s>firefox-keepalive: %s\n' "$lvl" "$*" >&2
+    else
+        printf 'firefox-keepalive: %s\n' "$*" >&2
+    fi
+}
+
+# Process exists and is not a zombie.
+alive() {
+    local s
+    { s=$(<"/proc/$1/stat"); } 2>/dev/null || return 1
+    s=${s##*) }
+    [[ ${s:0:1} != Z ]]
+}
+
+running() { pgrep -u "$UID" -x "$PROC" >/dev/null; }
+
+# Interruptible by traps, unlike a foreground sleep.
+nap() {
+    sleep "$1" &
+    wait $!
+}
+
+put() { # atomic write: put <name> <value>
+    printf '%s\n' "$2" >"$DIR/$1.tmp" && mv -f "$DIR/$1.tmp" "$DIR/$1"
+}
+
+rm_state() { rm -f "$DIR/window-id" "$DIR/last-window-id" "$DIR/pid" "$DIR"/*.tmp; }
+
+window_pid() { # window id -> pid, empty if the window is gone
+    niri msg --json windows 2>/dev/null |
+        jq -r --argjson id "$1" '.[] | select(.id == $id) | .pid // empty'
+}
+
+park() {
+    # window-id first, so the bar plugin never shows the keepalive window.
+    put window-id "$WID"
+    if niri msg action move-window-to-workspace --window-id "$WID" --focus false \
+        "$WORKSPACE" >/dev/null; then
+        put last-window-id "$WID"
+        log 6 "parked window $WID (pid $PID) on workspace '$WORKSPACE'"
+    else
+        rm -f "$DIR/window-id"
+        log 3 "could not move window $WID to workspace '$WORKSPACE'"
+    fi
+}
+
+# Move the window back to the focused workspace, if it is still parked.
+# A workspace index is resolved on the window's own monitor, so across monitors
+# the window goes to the focused output instead (it lands on that output's active
+# workspace, which is the focused one). Same monitor: name or index works.
+unpark() {
+    local parked_ws win_ws park_out foc_out foc_ref
+    local ws
+    ws=$(niri msg --json workspaces 2>/dev/null) || return 0
+    parked_ws=$(jq -r --arg n "$WORKSPACE" '.[] | select(.name == $n) | "\(.id) \(.output)"' <<<"$ws")
+    read -r parked_ws park_out <<<"$parked_ws"
+    win_ws=$(niri msg --json windows 2>/dev/null |
+        jq -r --argjson id "$WID" '.[] | select(.id == $id) | .workspace_id')
+    [[ -n $parked_ws && $win_ws == "$parked_ws" ]] || return 0
+    read -r foc_out foc_ref < <(jq -r '.[] | select(.is_focused) |
+        "\(.output) \(if .name then .name else (.idx | tostring) end)"' <<<"$ws")
+    if [[ -z $foc_out ]]; then
+        log 4 "no focused workspace; leaving window $WID on '$WORKSPACE'"
+        return 0
+    fi
+    if [[ $foc_out != "$park_out" ]]; then
+        niri msg action move-window-to-monitor --id "$WID" "$foc_out" >/dev/null &&
+            log 6 "unparked window $WID to output $foc_out" && return 0
+    else
+        niri msg action move-window-to-workspace --window-id "$WID" --focus false \
+            "$foc_ref" >/dev/null &&
+            log 6 "unparked window $WID to workspace '$foc_ref'" && return 0
+    fi
+    log 4 "could not unpark window $WID"
+}
+
+# Event stream, reduced by jq to "W <id>" (window of $PID seen) and "C <id>" (window closed).
+start_stream() {
+    coproc EV {
+        niri msg --json event-stream |
+            jq --unbuffered -r --argjson pid "$PID" '
+                ((.WindowsChanged.windows[]?, .WindowOpenedOrChanged.window?)
+                    | select(. != null and .pid == $pid) | "W \(.id)"),
+                (.WindowClosed.id? | select(. != null) | "C \(.)")'
+    }
+}
+
+stop_stream() {
+    [[ -n ${EV_PID:-} ]] || return 0
+    pkill -P "$EV_PID" 2>/dev/null
+    kill "$EV_PID" 2>/dev/null
+    wait "$EV_PID" 2>/dev/null
+}
+
+shutdown() {
+    trap - TERM INT
+    log 6 "stopping; Firefox keeps running"
+    [[ -n ${WAITER:-} ]] && kill "$WAITER" 2>/dev/null
+    stop_stream
+    [[ -n $WID ]] && unpark
+    rm -f "$DIR/window-id"
+    exit 0
+}
+
+# Watch the keepalive process until it exits. PID is set; WID is set when adopted.
+# Returns 0 on a normal exit, 1 on a crash (exit before opening a window), 2 if the
+# event stream died (niri gone).
+monitor() {
+    local start=$SECONDS tag id rc
+    start_stream
+    while :; do
+        if read -r -t 1 -u "${EV[0]}" tag id; then
+            case $tag in
+            W)
+                if [[ -z $WID && $GONE == 0 ]]; then
+                    # The first window of the process we started is the keepalive;
+                    # later windows of the same process are the user's.
+                    WID=$id GOT=1
+                    park
+                fi
+                ;;
+            C)
+                if [[ -n $WID && $id == "$WID" ]]; then
+                    log 6 "keepalive window $WID closed"
+                    rm -f "$DIR/window-id" "$DIR/last-window-id"
+                    WID= GONE=1
+                fi
+                ;;
+            esac
+        else
+            rc=$?
+            if ((rc <= 128)); then
+                log 3 "niri event stream ended"
+                stop_stream
+                return 2
+            fi
+        fi
+        alive "$PID" && continue
+        stop_stream
+        rm_state
+        WID= GONE=0
+        if ((GOT == 0 && SECONDS - start < MIN_LIFETIME)); then
+            return 1
+        fi
+        log 6 "Firefox (pid $PID) exited"
+        return 0
+    done
+}
+
+# Re-adopt a keepalive Firefox (and its window) left running by an earlier daemon.
+adopt() {
+    local p id f
+    [[ -r $DIR/pid ]] || return 1
+    read -r p <"$DIR/pid" && [[ $p =~ ^[0-9]+$ ]] || return 1
+    alive "$p" && [[ $(<"/proc/$p/comm") == "$PROC" ]] || return 1
+    for f in window-id last-window-id; do
+        [[ -r $DIR/$f ]] && read -r id <"$DIR/$f" && [[ $id =~ ^[0-9]+$ ]] || continue
+        if [[ $(window_pid "$id") == "$p" ]]; then
+            PID=$p WID=$id GOT=1 GONE=0
+            return 0
+        fi
+    done
+    return 1
+}
+
+wait_gone() {
+    while running; do
+        pidwait -u "$UID" -x "$PROC" &
+        WAITER=$!
+        wait "$WAITER" || nap 1
+    done
+}
+
+trap shutdown TERM INT
+trap 'rm -f "$DIR/window-id"' EXIT
+
+if adopt; then
+    log 6 "adopting Firefox pid $PID, window $WID"
+    park
+    monitor
+    rc=$?
+    ((rc == 2)) && exit 1
+else
+    rm_state
+fi
+
+while :; do
+    wait_gone
+    nap "$DELAY"
+    running && continue
+    "${LAUNCH[@]}" &
+    PID=$!
+    GOT=0 GONE=0 WID=
+    put pid "$PID"
+    log 6 "launched ${LAUNCH[*]} (pid $PID)"
+    monitor
+    rc=$?
+    if ((rc == 2)); then
+        exit 1
+    elif ((rc == 1)); then
+        log 3 "Firefox exited before opening a window; not relaunching"
+        exit 0
+    fi
+done
