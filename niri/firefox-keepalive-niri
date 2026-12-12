@@ -76,6 +76,25 @@ window_pid() { # window id -> pid, empty if the window is gone
         jq -r --argjson id "$1" '.[] | select(.id == $id) | .pid // empty'
 }
 
+# Named workspaces sit first on their monitor, so at login niri shows the parking
+# workspace and the keepalive window on it. If the parking workspace is the one
+# showing, switch its monitor to the next workspace, then give focus back.
+leave_park_ws() {
+    local ws park_out foc_out
+    ws=$(niri msg --json workspaces 2>/dev/null) || return 0
+    park_out=$(jq -r --arg n "$WORKSPACE" '.[] | select(.name == $n and .is_active) | .output' <<<"$ws")
+    [[ -n $park_out ]] || return 0
+    foc_out=$(jq -r '.[] | select(.is_focused) | .output' <<<"$ws")
+    if [[ $foc_out != "$park_out" ]]; then
+        niri msg action focus-monitor "$park_out" >/dev/null || return 0
+    fi
+    niri msg action focus-workspace-down >/dev/null &&
+        log 6 "switched output $park_out away from workspace '$WORKSPACE'"
+    if [[ -n $foc_out && $foc_out != "$park_out" ]]; then
+        niri msg action focus-monitor "$foc_out" >/dev/null
+    fi
+}
+
 park() {
     # window-id first, so the bar plugin never shows the keepalive window.
     put window-id "$WID"
@@ -83,6 +102,7 @@ park() {
         "$WORKSPACE" >/dev/null; then
         put last-window-id "$WID"
         log 6 "parked window $WID (pid $PID) on workspace '$WORKSPACE'"
+        leave_park_ws
     else
         rm -f "$DIR/window-id"
         log 3 "could not move window $WID to workspace '$WORKSPACE'"
