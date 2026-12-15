@@ -1,0 +1,161 @@
+#!/bin/sh
+# Build a patched copy of the DankMaterialShell config dir, so the built-in "Running Apps" bar widget
+# leaves out the parked firefox-keepalive window (and nothing else).
+#
+# DMS (`dms run`) prefers ~/.config/quickshell/dms over /usr/share/quickshell/dms, so a copy there wins.
+# The copy is rebuilt from the installed package on every DMS start (see dms.service.d/keepalive-overlay.conf).
+#
+# This must never stop the bar from starting: on any failure the overlay is removed (DMS then uses the
+# stock config), a warning is logged, and the exit status is still 0.
+#
+# Usage: dms-keepalive-overlay           build or rebuild the overlay
+#        dms-keepalive-overlay --remove  delete the overlay (only if this script created it)
+#
+# Environment overrides (for testing):
+#   DMS_OVERLAY_SRC   source config dir      (default /usr/share/quickshell/dms)
+#   DMS_OVERLAY_DEST  overlay dir to create  (default ${XDG_CONFIG_HOME:-$HOME/.config}/quickshell/dms)
+
+SRC=${DMS_OVERLAY_SRC:-/usr/share/quickshell/dms}
+DEST=${DMS_OVERLAY_DEST:-${XDG_CONFIG_HOME:-$HOME/.config}/quickshell/dms}
+MARKER=.dms-keepalive-overlay
+TARGET=Modules/DankBar/Widgets/RunningApps.qml
+TMP=
+
+log() { echo "dms-keepalive-overlay: $*" >&2; }
+
+cleanup() { [ -n "$TMP" ] && [ -d "$TMP" ] && rm -rf -- "$TMP"; }
+trap cleanup EXIT
+trap 'exit 0' HUP INT TERM
+
+# Delete a directory only if this script created it (it holds the marker file).
+remove_ours() {
+    [ -e "$1" ] || [ -L "$1" ] || return 0
+    if [ -f "$1/$MARKER" ] && [ ! -L "$1" ]; then
+        rm -rf -- "$1"
+    else
+        log "warning: $1 was not created by this script, leaving it alone"
+        return 1
+    fi
+}
+
+# The patch to RunningApps.qml (relative to the config dir root). It is applied without fuzz, so a DMS
+# update that changes the surrounding code makes it fail, and DMS falls back to the stock widget.
+apply_patch() {
+    patch -F0 -s --no-backup-if-mismatch "$1" <<'PATCH'
+--- a/RunningApps.qml
++++ b/RunningApps.qml
+@@ -2,6 +2,7 @@
+ import QtQuick.Controls
+ import QtQuick.Effects
+ import Quickshell
++import Quickshell.Io
+ import Quickshell.Wayland
+ import Quickshell.Widgets
+ import qs.Common
+@@ -71,12 +72,41 @@
+     readonly property bool _currentMonitor: widgetData?.runningAppsCurrentMonitor !== undefined ? widgetData.runningAppsCurrentMonitor : SettingsData.runningAppsCurrentMonitor
+     readonly property bool _groupByApp: widgetData?.runningAppsGroupByApp !== undefined ? widgetData.runningAppsGroupByApp : SettingsData.runningAppsGroupByApp
+ 
++    // dms-keepalive-overlay: firefox-keepalive parks its hidden window on niri and writes its
++    // niri window id to this file only while parked. That one window is left out of this list.
++    property string keepaliveFilePath: Quickshell.env("XDG_RUNTIME_DIR") + "/firefox-keepalive/window-id"
++    property int keepaliveWindowId: -1
++
++    FileView {
++        id: keepaliveFileView
++        path: root.keepaliveFilePath
++        printErrors: false
++        watchChanges: true
++        onFileChanged: reload()
++        // The file can be replaced via mv or vanish, so also re-read on every niri window event.
++        onLoaded: {
++            const id = parseInt(text().trim(), 10);
++            root.keepaliveWindowId = isNaN(id) ? -1 : id;
++        }
++        onLoadFailed: root.keepaliveWindowId = -1
++    }
++
++    Connections {
++        target: NiriService
++        function onWindowsChanged() {
++            keepaliveFileView.reload();
++        }
++    }
++
+     readonly property var sortedToplevels: {
+         _toplevelsUpdateTrigger;
+         let toplevels = CompositorService.sortedToplevels;
+         if (!toplevels || toplevels.length === 0)
+             return [];
+ 
++        if (keepaliveWindowId >= 0)
++            toplevels = toplevels.filter(t => t.niriWindowId !== keepaliveWindowId);
++
+         if (_currentWorkspace)
+             toplevels = CompositorService.filterCurrentWorkspace(toplevels, parentScreen?.name) || [];
+         if (_currentMonitor)
+PATCH
+}
+
+build() {
+    [ -f "$SRC/shell.qml" ] || { log "no shell.qml in $SRC"; return 1; }
+    [ -f "$SRC/$TARGET" ] || { log "no $TARGET in $SRC"; return 1; }
+
+    # Refuse to touch a directory we did not create.
+    if [ -e "$DEST" ] || [ -L "$DEST" ]; then
+        if [ ! -f "$DEST/$MARKER" ] || [ -L "$DEST" ]; then
+            log "warning: $DEST exists and was not created by this script, leaving it alone"
+            return 2
+        fi
+    fi
+
+    PARENT=$(dirname -- "$DEST")
+    mkdir -p -- "$PARENT" || return 1
+    # Build next to the destination so the final rename stays on one filesystem.
+    TMP=$(mktemp -d -- "$PARENT/.dms-overlay-new.XXXXXX") || return 1
+
+    cp -a --reflink=auto -- "$SRC/." "$TMP/" || { log "copy failed"; return 1; }
+    chmod -R u+w -- "$TMP"
+    apply_patch "$TMP/$TARGET" || { log "patch does not apply to this DMS version"; return 1; }
+    grep -q 'dms-keepalive-overlay' "$TMP/$TARGET" || { log "patched file lacks the expected change"; return 1; }
+
+    # The copy must differ from the source in exactly the one patched file.
+    changed=$(diff -rq -- "$SRC" "$TMP" 2>&1)
+    [ "$changed" = "Files $SRC/$TARGET and $TMP/$TARGET differ" ] || {
+        log "unexpected differences from source: $changed"
+        return 1
+    }
+
+    printf 'source=%s\npatched=%s\ncreated=%s\n' "$SRC" "$TARGET" "$(date -Is)" > "$TMP/$MARKER" || return 1
+
+    # Swap in. The old overlay (ours, checked above) goes away only after the new one is in place.
+    if [ -e "$DEST" ]; then
+        mv -- "$DEST" "$TMP.old" || return 1
+    fi
+    if ! mv -- "$TMP" "$DEST"; then
+        [ -e "$TMP.old" ] && mv -- "$TMP.old" "$DEST"
+        return 1
+    fi
+    TMP=
+    rm -rf -- "$PARENT"/.dms-overlay-new.*.old
+    log "overlay built at $DEST"
+    return 0
+}
+
+if [ "${1:-}" = "--remove" ]; then
+    remove_ours "$DEST" && log "overlay removed"
+    rmdir -- "$(dirname -- "$DEST")" 2>/dev/null
+    exit 0
+fi
+
+build
+rc=$?
+case $rc in
+0) ;;
+2) ;; # unmarked directory: already warned, nothing touched
+*)
+    log "warning: could not build the overlay, DMS will use the stock widget"
+    remove_ours "$DEST" || true
+    ;;
+esac
+exit 0
