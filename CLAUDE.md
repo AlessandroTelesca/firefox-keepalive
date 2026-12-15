@@ -49,6 +49,6 @@ Bash daemon `niri/firefox-keepalive-niri` plus systemd user unit `niri/firefox-k
 - Env overrides (for testing with a harmless stand-in; run the script directly, not the service):
   - `FIREFOX_KEEPALIVE_CMD`: launch command, split on whitespace.
   - `FIREFOX_KEEPALIVE_PROC`: process name for "is Firefox running" (`pgrep -x`).
-  - `FIREFOX_KEEPALIVE_WORKSPACE`, `FIREFOX_KEEPALIVE_DELAY`, `FIREFOX_KEEPALIVE_MIN_LIFETIME`.
+  - `FIREFOX_KEEPALIVE_WORKSPACE`, `FIREFOX_KEEPALIVE_DELAY`, `FIREFOX_KEEPALIVE_MIN_LIFETIME`, `FIREFOX_KEEPALIVE_SETTLE` (seconds after a launch-time park during which the parking workspace is left again if something re-focuses the window; default 10, 0 disables).
   - Example: `FIREFOX_KEEPALIVE_PROC=zenity FIREFOX_KEEPALIVE_DELAY=1 FIREFOX_KEEPALIVE_CMD="systemd-run --user --scope --quiet --collect zenity --info" niri/firefox-keepalive-niri`. Stop it with `kill -TERM <its pid>` (not `pgrep -f`, the coproc subshell matches too), and kill the stand-in by pid.
 - Unpark: a workspace index resolves on the window's own monitor, so across monitors it uses `move-window-to-monitor` to the focused output; on the same monitor it uses the focused workspace's name or index.

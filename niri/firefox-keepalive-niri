@@ -11,7 +11,7 @@
 #   pid             PID of the keepalive Firefox
 #   last-window-id  like window-id, but kept across a clean stop, for re-adoption
 #
-# Env overrides (for testing): FIREFOX_KEEPALIVE_{CMD,PROC,WORKSPACE,DELAY,MIN_LIFETIME}.
+# Env overrides (for testing): FIREFOX_KEEPALIVE_{CMD,PROC,WORKSPACE,DELAY,MIN_LIFETIME,SETTLE}.
 
 set -u
 
@@ -21,6 +21,10 @@ WORKSPACE=${FIREFOX_KEEPALIVE_WORKSPACE:-minimized}
 DELAY=${FIREFOX_KEEPALIVE_DELAY:-3}
 # A keepalive that dies this fast without ever opening a window is crashing.
 MIN_LIFETIME=${FIREFOX_KEEPALIVE_MIN_LIFETIME:-10}
+# After parking a freshly launched window, keep the parking workspace out of sight
+# for this many seconds: something (Firefox, a shell starting up) may focus the
+# window again at login. 0 disables. Afterwards the user may open it freely.
+SETTLE=${FIREFOX_KEEPALIVE_SETTLE:-10}
 # systemd-run --scope execs Firefox in place (same PID, own scope, so stopping
 # this service leaves it running); /usr/bin/firefox also execs the real binary.
 if [[ -n ${FIREFOX_KEEPALIVE_CMD:-} ]]; then
@@ -37,6 +41,9 @@ PID=       # keepalive Firefox PID
 WID=       # keepalive window id while it exists
 GOT=0      # did the keepalive process ever open a window
 GONE=0     # keepalive window was closed; later windows of the PID are the user's
+BACK_OUT=    # output that last had focus off the parking workspace
+SETTLE_END=  # SECONDS when post-launch settling ends; empty when not settling
+CHECKED=0    # SECONDS of the last settling check
 
 # Journal priority prefixes (<3> error, <4> warning, <6> info) only under systemd.
 log() {
@@ -78,10 +85,15 @@ window_pid() { # window id -> pid, empty if the window is gone
 
 # Named workspaces sit first on their monitor, so at login niri shows the parking
 # workspace and the keepalive window on it. If the parking workspace is the one
-# showing, switch its monitor to the next workspace, then give focus back.
+# showing, switch its monitor to the next workspace, then give focus back to the
+# output that last had focus off the parking workspace (BACK_OUT; empty if unknown).
+# Called once when parking, then about once a second while settling (see monitor),
+# since something may focus the new window again and bring the workspace back.
 leave_park_ws() {
     local ws park_out foc_out
     ws=$(niri msg --json workspaces 2>/dev/null) || return 0
+    foc_out=$(jq -r --arg n "$WORKSPACE" '.[] | select(.is_focused and .name != $n) | .output' <<<"$ws")
+    [[ -n $foc_out ]] && BACK_OUT=$foc_out
     park_out=$(jq -r --arg n "$WORKSPACE" '.[] | select(.name == $n and .is_active) | .output' <<<"$ws")
     [[ -n $park_out ]] || return 0
     foc_out=$(jq -r '.[] | select(.is_focused) | .output' <<<"$ws")
@@ -90,8 +102,8 @@ leave_park_ws() {
     fi
     niri msg action focus-workspace-down >/dev/null &&
         log 6 "switched output $park_out away from workspace '$WORKSPACE'"
-    if [[ -n $foc_out && $foc_out != "$park_out" ]]; then
-        niri msg action focus-monitor "$foc_out" >/dev/null
+    if [[ -n $BACK_OUT && $BACK_OUT != "$park_out" ]]; then
+        niri msg action focus-monitor "$BACK_OUT" >/dev/null
     fi
 }
 
@@ -182,6 +194,7 @@ monitor() {
                     # later windows of the same process are the user's.
                     WID=$id GOT=1
                     park
+                    SETTLE_END=$((SECONDS + SETTLE)) CHECKED=$SECONDS
                 fi
                 ;;
             C)
@@ -200,10 +213,19 @@ monitor() {
                 return 2
             fi
         fi
+        # Settling: re-check about once a second, however busy the event stream is.
+        if [[ -n $SETTLE_END ]]; then
+            if [[ -z $WID ]] || ((SECONDS >= SETTLE_END)); then
+                SETTLE_END=
+            elif ((SECONDS != CHECKED)); then
+                CHECKED=$SECONDS
+                leave_park_ws
+            fi
+        fi
         alive "$PID" && continue
         stop_stream
         rm_state
-        WID= GONE=0
+        WID= GONE=0 SETTLE_END=
         if ((GOT == 0 && SECONDS - start < MIN_LIFETIME)); then
             return 1
         fi
